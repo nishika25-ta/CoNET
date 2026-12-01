@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "common",
+    "host",
+]
+exclude = [
+    "client/native",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Keep dependencies (openh264's C code, windows-capture) optimized even in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+# windows-capture 2.0.1 with three capture buffers instead of one (see FRAME_POOL_BUFFERS).
+[patch.crates-io]
+windows-capture = { path = "host/vendor/windows-capture" }
