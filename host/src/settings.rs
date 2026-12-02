@@ -6,7 +6,7 @@ use tracing::warn;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Stream rate; 0 follows the tablet's own panel.
+    /// Stream rate; 0 was never chosen, which means 60.
     pub fps: u32,
     /// Fixed bitrate; 0 adapts to the link.
     pub kbps: u32,

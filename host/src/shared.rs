@@ -164,6 +164,9 @@ pub struct HostShared {
     pub idle: AtomicBool,
     settings: Mutex<Settings>,
     settings_path: Option<std::path::PathBuf>,
+    /// The PC went down during the last session, and the user has not let the tablet back in yet.
+    pub went_down: AtomicBool,
+    session_note: Option<std::path::PathBuf>,
 }
 
 impl HostShared {
@@ -175,7 +178,33 @@ impl HostShared {
         // With automatic connection off the user lets the tablet in each time.
         shared.hold.store(!settings.auto_connect, Ordering::Relaxed);
         shared.settings = Mutex::new(settings);
+        shared.session_note = crate::crash_guard::default_path();
+        shared.check_last_session();
         shared
+    }
+
+    /// After the PC went down during a session, no tablet connects by itself: that could bring the
+    /// PC down again and again.
+    fn check_last_session(&self) {
+        if self.session_note.as_deref().is_some_and(crate::crash_guard::check) {
+            tracing::warn!("This PC went down during the last session; waiting for the user");
+            self.went_down.store(true, Ordering::Relaxed);
+            self.hold.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn session_began(&self) {
+        if let Some(path) = &self.session_note {
+            crate::crash_guard::begin(path);
+        }
+        self.client_connected.store(true, Ordering::Relaxed);
+    }
+
+    pub fn session_ended(&self) {
+        self.client_connected.store(false, Ordering::Relaxed);
+        if let Some(path) = &self.session_note {
+            crate::crash_guard::end(path);
+        }
     }
 
     pub fn settings(&self) -> Settings {
@@ -210,6 +239,11 @@ impl HostShared {
     }
 
     pub fn resume(&self) {
+        if self.went_down.swap(false, Ordering::Relaxed) {
+            if let Some(path) = &self.session_note {
+                crate::crash_guard::end(path);
+            }
+        }
         self.hold.store(false, Ordering::Relaxed);
     }
 
@@ -253,6 +287,8 @@ impl HostShared {
             idle: AtomicBool::new(false),
             settings: Mutex::new(Settings::default()),
             settings_path: None,
+            went_down: AtomicBool::new(false),
+            session_note: None,
         }
     }
 
@@ -343,5 +379,43 @@ impl HostShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_monitor_rect(live.left, live.top, live.width, live.height);
+    }
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+
+    #[test]
+    fn after_the_pc_went_down_only_the_user_lets_a_tablet_in() {
+        let dir = std::env::temp_dir().join(format!("conet-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("session.lock");
+        let host = || {
+            let display = ActiveDisplayInfo { hmonitor: 0, left: 0, top: 0, width: 64, height: 64, refresh_hz: 60 };
+            let mut s = HostShared::with_pairing(PointerInjector::new(64, 64).unwrap(), display, Arc::new(PairingStore::load(None)));
+            s.session_note = Some(note.clone());
+            s.check_last_session();
+            s
+        };
+        let s = host();
+        assert!(!s.hold.load(Ordering::Relaxed));
+        s.session_began();
+        assert!(note.exists() && s.client_connected.load(Ordering::Relaxed));
+        s.session_ended();
+        assert!(!note.exists() && !s.client_connected.load(Ordering::Relaxed));
+
+        std::fs::write(&note, "1000").unwrap();
+        // Starting CoNET again and again does not get past it...
+        for _ in 0..2 {
+            let s = host();
+            assert!(s.hold.load(Ordering::Relaxed) && s.went_down.load(Ordering::Relaxed));
+        }
+        // ...only the user does, once.
+        let s = host();
+        s.resume();
+        assert!(!s.hold.load(Ordering::Relaxed) && !s.went_down.load(Ordering::Relaxed) && !note.exists());
+        assert!(!host().hold.load(Ordering::Relaxed));
+        std::fs::remove_dir(dir).unwrap();
     }
 }

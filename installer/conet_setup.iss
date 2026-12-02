@@ -1,7 +1,7 @@
 ; CoNET installer (Inno Setup 6). Build: ISCC.exe /DHostExe=... /DApk=... installer\conet_setup.iss
 
 #define MyAppName "CoNET"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppExeName "conet-host.exe"
 #define VddDir "{sd}\VirtualDisplayDriver"
 

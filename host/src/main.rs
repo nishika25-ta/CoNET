@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 mod capture;
+mod crash_guard;
 #[cfg(windows)]
 mod driver_setup;
 mod input;
@@ -82,6 +83,11 @@ async fn run() -> Result<()> {
             Some(capture::virtual_display::GUARD_ARG) => {
                 if let Some(pid) = args.next().and_then(|p| p.parse().ok()) {
                     capture::virtual_display::run_guard(pid);
+                    // CoNET is gone but Windows is not: that was no crash of the PC. (A note from
+                    // before this start of Windows stays: the user has not answered it.)
+                    if let Some(path) = crash_guard::default_path() {
+                        crash_guard::check(&path);
+                    }
                 }
                 return Ok(());
             }

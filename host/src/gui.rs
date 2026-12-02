@@ -150,6 +150,8 @@ struct Model {
     link: Option<LinkKind>,
     active: Option<ClientId>,
     held: bool,
+    /// The PC went down while a tablet was connected.
+    went_down: bool,
     screens: Vec<Screen>,
     rate: u32,
     chosen_rate: u32,
@@ -331,6 +333,7 @@ impl Ui {
             link: session.as_ref().map(|s| s.link),
             active: session.as_ref().map(|s| s.client_id),
             held: shared.hold.load(Ordering::Relaxed),
+            went_down: shared.went_down.load(Ordering::Relaxed),
             device,
             rate,
             chosen_rate: if settings.fps != 0 { settings.fps } else { rate },
@@ -636,6 +639,7 @@ fn sentence(m: &Model) -> (String, bool) {
         (Some(name), true) => (format!("{name} is your second screen, over {how}."), false),
         _ if !m.driver => ("The display driver is missing. Run the CoNET installer again.".into(), true),
         _ if m.paused.is_some() => (format!("Too many wrong PINs. Pairing reopens in {} s.", m.paused.unwrap_or(0)), true),
+        _ if m.went_down => ("This PC restarted while your tablet was connected. Press Connect to try again.".into(), true),
         _ if m.held => ("Paused. Press Connect to let your tablet in.".into(), false),
         _ if m.asking.is_some() => (format!("{} wants to pair. Press Pair tablet if it is yours.", friendly(m.asking.as_deref().unwrap_or(""))), false),
         _ if m.addresses.is_empty() => ("Plug in your tablet, or connect this PC to Wi-Fi.".into(), false),
@@ -1448,6 +1452,9 @@ unsafe fn quit(hwnd: HWND) -> ! {
         // Tell the tablet rather than leave it to time out.
         shared.hold_connections();
         std::thread::sleep(Duration::from_millis(350));
+        if !shared.went_down.load(Ordering::Relaxed) {
+            shared.session_ended();
+        }
     }
     let _ = KillTimer(hwnd, TIMER_TICK);
     let _ = Shell_NotifyIconW(NIM_DELETE, &tray(hwnd));
@@ -1797,6 +1804,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 if let Some(shared) = SHARED.get() {
+                    if !shared.went_down.load(Ordering::Relaxed) {
+                        shared.session_ended();
+                    }
                     shared.is_running.store(false, Ordering::SeqCst);
                 }
                 crate::capture::virtual_display::detach();
@@ -1835,6 +1845,9 @@ unsafe fn run_window(shared: &Arc<HostShared>, visible: bool) -> windows::core::
     let _ = Shell_NotifyIconW(NIM_ADD, &tray(hwnd));
     SetTimer(hwnd, TIMER_TICK, 1000, None);
     info!("CoNET window ready");
+    if shared.went_down.load(Ordering::Relaxed) {
+        balloon(hwnd, "CoNET is paused", "This PC restarted while your tablet was connected. Open CoNET to continue.");
+    }
 
     let mut msg = MSG::default();
     while shared.is_running.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2107,6 +2120,7 @@ mod tests {
             link: connected.then_some(LinkKind::UsbTether),
             active: devices.first().map(|d| d.0).filter(|_| connected),
             held: false,
+            went_down: false,
             screens: vec![pc(), tablet(1920, 0)],
             rate: 144,
             chosen_rate: 144,

@@ -81,7 +81,7 @@ impl SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let shared = &self.shared;
-        shared.client_connected.store(false, Ordering::Relaxed);
+        shared.session_ended();
         shared.injector.lock().unwrap_or_else(|e| e.into_inner()).release_all();
         shared.keyboard.release_all();
         *shared.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -340,9 +340,7 @@ async fn run_session(
     info!("Android client '{}' connected from {peer} via {:?}", hello.device_name, link_kind);
 
     let attach_shared = shared.clone();
-    // A rate chosen in the window wins over the panel's own, but never exceeds it.
-    let chosen = shared.settings().fps;
-    let panel_hz = if chosen == 0 { hello.max_refresh_rate } else { chosen.min(hello.max_refresh_rate) };
+    let panel_hz = session_hz(shared.settings().fps, hello.max_refresh_rate);
     shared.panel_hz.store(hello.max_refresh_rate, Ordering::Relaxed);
     let (panel_w, panel_h) = ( hello.screen_width, hello.screen_height);
     let _ = tokio::task::spawn_blocking(move || show_tablet_display(&attach_shared, panel_hz, panel_w, panel_h)).await;
@@ -382,6 +380,11 @@ fn show_tablet_display(shared: &HostShared, panel_hz: u32, panel_w: u32, panel_h
 }
 
 /// Applies the tablet's capabilities and returns the stream configuration to confirm to it.
+/// Keep automatic sessions at 60 Hz. Explicit choices still respect the tablet's limit.
+fn session_hz(chosen: u32, tablet: u32) -> u32 {
+    (if chosen == 0 { 60 } else { chosen }).min(tablet)
+}
+
 fn apply_hello(shared: &HostShared, hello: &ClientHello, link_kind: LinkKind) -> ServerConfig {
     info!(
         "Handshake verified for '{}' ({}x{} @ {}Hz, max pixel rate: {} Mpx/s, stylus: {})",
@@ -483,7 +486,7 @@ async fn receive_loop(
     let config = apply_hello(&shared, &hello, link_kind);
     let _ = ctrl_tx.send(ControlMessage::ServerConfig(config)).await;
     shared.request_idr.store(true, Ordering::Relaxed);
-    shared.client_connected.store(true, Ordering::Relaxed);
+    shared.session_began();
 
     loop {
         let header = match reader.read(CLIENT_IDLE_TIMEOUT, MAX_CLIENT_PAYLOAD).await {
@@ -872,6 +875,14 @@ mod tests {
             t.seq = 0;
             Ok(t)
         }
+    }
+
+    #[test]
+    fn a_session_runs_at_60_hz_unless_the_user_chose_another_rate() {
+        assert_eq!(session_hz(0, 144), 60);
+        assert_eq!(session_hz(144, 144), 144);
+        assert_eq!(session_hz(144, 90), 90);
+        assert_eq!(session_hz(0, 48), 48);
     }
 
     async fn start() -> (Arc<HostShared>, u16, mpsc::Sender<VideoPacket>) {

@@ -193,8 +193,11 @@ impl EncoderState {
             return;
         }
         let scale = (self.frame_gap_ewma * fps).clamp(1.0, MAX_BUDGET_SCALE);
-        // Near full rate, use the wire bitrate exactly rather than creeping above it.
-        let scale = if scale < 1.1 { 1.0 } else { scale };
+        // Near full rate, use the wire bitrate exactly rather than creeping above it. The way up
+        // is further than the way down: a 144 Hz stream that delivers 115 to 135 frames otherwise
+        // hops between two bitrates several times a second, which shows as pulsing sharpness.
+        let raised = self.encoder_bitrate > self.wire_bitrate;
+        let scale = if scale < if raised { 1.25 } else { 1.5 } { 1.0 } else { scale };
         let wanted = ((self.wire_bitrate as f64 * scale) as u32).min(BUDGET_CEILING_BPS.max(self.wire_bitrate));
         let current = self.encoder_bitrate.max(1);
         let raise = wanted as f64 > current as f64 * 1.15 && now.duration_since(self.budget_changed_at) >= BUDGET_RAISE_INTERVAL;
@@ -576,17 +579,29 @@ impl EncoderState {
             }
             _ => return false,
         };
-        self.last_submitted = Some((pts_us, captured_at));
+        let took = result.is_ok() && encoder.took_frame();
+        if took {
+            self.last_submitted = Some((pts_us, captured_at));
+        }
 
         let packets = match result {
             Ok(p) => p,
             Err(e) => {
                 warn!("Cached frame encode error: {:#}", e);
+                if e.to_string().contains("device reset") {
+                    // Rebuilt with the next captured frame.
+                    self.encoder = None;
+                    self.encoder_device = 0;
+                    shared.request_idr.store(true, Ordering::Relaxed);
+                }
                 return false;
             }
         };
 
         self.publish_all(video_tx, shared, packets, pts_us, captured_at);
+        if !took {
+            return false;
+        }
         let interval = frame_interval(shared);
         self.note_encoded(captured_at, interval);
         if force_idr {
@@ -760,7 +775,8 @@ impl GraphicsCaptureApiHandler for ScreenCaptureHandler {
         let pts_us = captured_at.duration_since(state.start_time).as_micros() as u64;
         state.pace_bitrate(captured_at);
         let encoder = state.encoder.as_mut().expect("encoder ensured above");
-        if self.shared.request_idr.swap(false, Ordering::Relaxed) {
+        let idr = self.shared.request_idr.swap(false, Ordering::Relaxed);
+        if idr {
             encoder.force_intra_frame();
         }
 
@@ -783,7 +799,10 @@ impl GraphicsCaptureApiHandler for ScreenCaptureHandler {
             cpu_buffer = Some((buffer, row_pitch));
             res
         };
-        state.last_submitted = Some((pts_us, captured_at));
+        let took = result.is_ok() && state.encoder.as_ref().is_some_and(|e| e.took_frame());
+        if took {
+            state.last_submitted = Some((pts_us, captured_at));
+        }
 
         let packets = match result {
             Ok(p) => p,
@@ -813,7 +832,17 @@ impl GraphicsCaptureApiHandler for ScreenCaptureHandler {
                 return Ok(());
             }
         };
-        self.shared.stats.record_encode(captured_at.elapsed());
+        if took {
+            self.shared.stats.record_encode(captured_at.elapsed());
+        } else {
+            // The GPU is busy. This may be the last change for a while, so the pump sends it as
+            // soon as the encoder takes frames again; the picture must not stay behind.
+            state.flush_pending = true;
+            self.shared.stats.record_drop();
+            if idr {
+                self.shared.request_idr.store(true, Ordering::Relaxed);
+            }
+        }
 
         state.publish_all(&self.video_tx, &self.shared, packets, pts_us, captured_at);
 
@@ -1137,6 +1166,60 @@ mod rate_cap_tests {
             state.note_congestion(&shared);
         }
         assert_eq!(shared.target_bitrate_kbps.load(Ordering::Relaxed), 32_000);
+    }
+
+    /// Refuses the next frame, as a busy GPU does.
+    struct BusyEncoder(bool);
+    impl VideoEncoder for BusyEncoder {
+        fn encode(&mut self, _: FrameInput<'_>, _: u32, _: u32, _: u64) -> anyhow::Result<Vec<Vec<u8>>> {
+            self.0 = !self.0;
+            Ok(Vec::new())
+        }
+        fn took_frame(&self) -> bool {
+            !self.0
+        }
+        fn force_intra_frame(&mut self) {}
+        fn name(&self) -> &'static str {
+            "busy"
+        }
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::Hevc
+        }
+    }
+
+    #[test]
+    fn a_frame_the_encoder_refused_is_sent_again() {
+        let display = ActiveDisplayInfo { hmonitor: 0, left: 0, top: 0, width: 64, height: 64, refresh_hz: 120 };
+        let injector = crate::input::PointerInjector::new(64, 64).unwrap();
+        let shared = HostShared::with_pairing(injector, display, Arc::new(crate::transport::PairingStore::load(None)));
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut state = EncoderState::new();
+        state.encoder = Some(Box::new(BusyEncoder(false)));
+        state.encoder_fps = 120;
+        state.cache_cpu_frame(&[0u8; 64 * 64 * 4], 64 * 4, 64, 64);
+        state.flush_pending = true;
+        assert!(!state.encode_cached(&tx, &shared, false), "refused");
+        assert!(state.flush_pending, "still owed to the tablet");
+        assert!(state.encode_cached(&tx, &shared, false), "sent at the next try");
+        assert!(!state.flush_pending);
+    }
+
+    /// The rates a real 144 Hz session delivers while the picture moves. The bitrate must settle.
+    #[test]
+    fn the_bitrate_does_not_hop_around_full_speed() {
+        let mut state = paced_state();
+        state.encoder_fps = 144;
+        let mut t = Instant::now();
+        let mut changes = 0;
+        for fps in [141u64, 125, 115, 133, 117, 131, 101, 131, 119, 133, 110, 131].iter().cycle().take(600) {
+            let before = state.encoder_bitrate;
+            for _ in 0..8 {
+                state.pace_bitrate(t);
+                t += Duration::from_micros(1_000_000 / fps);
+            }
+            changes += usize::from(state.encoder_bitrate != before);
+        }
+        assert!(changes <= 1, "changed {changes} times");
     }
 
     struct FakeEncoder;

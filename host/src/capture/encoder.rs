@@ -39,6 +39,12 @@ pub trait VideoEncoder: Send {
     /// Encodes one frame. Returns every access unit that became ready (usually exactly one).
     fn encode(&mut self, input: FrameInput<'_>, width: u32, height: u32, pts_us: u64) -> Result<Vec<Vec<u8>>>;
 
+    /// Whether the last `encode` took its frame. A busy GPU refuses one, which must then be sent
+    /// later: it may be the last change on the screen.
+    fn took_frame(&self) -> bool {
+        true
+    }
+
     fn force_intra_frame(&mut self);
 
     /// Returns output that finished after `encode` returned, without submitting a frame.
@@ -90,6 +96,8 @@ const OUTPUT_WAIT: Duration = Duration::from_millis(40);
 /// Above this rate one frame overlaps the next in the encoder: on a hybrid laptop copying a frame
 /// between GPUs and encoding it takes longer than a 120 or 144 Hz refresh, though neither does alone.
 const OVERLAP_ABOVE_FPS: u32 = 90;
+/// After this many refused frames in a row (about a second) the encoder counts as hung.
+const MAX_REFUSED: u32 = 20;
 /// Encoder preset for those rates (0 = fastest, 100 = best quality).
 const HIGH_RATE_QUALITY_VS_SPEED: u32 = 25;
 /// Longest a closing encoder waits for the frames still inside it.
@@ -131,6 +139,8 @@ pub struct MfVideoEncoder {
     frame_index: u64,
     /// Outstanding `METransformNeedInput` credits.
     need_input: u32,
+    /// Frames refused in a row; 0 after one was taken.
+    refused: u32,
     /// Frames submitted whose output has not been collected yet.
     in_flight: u32,
     /// Frames the encoder is allowed to hold back. Stays 0 for low-latency (1-in-1-out) encoders.
@@ -352,6 +362,7 @@ impl MfVideoEncoder {
             frame_duration_100ns: 10_000_000 / fps.max(1) as i64,
             frame_index: 0,
             need_input: 0,
+            refused: 0,
             in_flight: 0,
             allowed_lag: base_lag,
             base_lag,
@@ -549,12 +560,20 @@ impl VideoEncoder for MfVideoEncoder {
 
         let input_wait = if self.frame_index == 0 { FIRST_INPUT_WAIT } else { INPUT_WAIT };
         let deadline = Instant::now() + input_wait;
-        while self.need_input == 0 {
+        // Every buffer may still be in use even though the encoder asks for more: after slow outputs
+        // a new frame would be copied over one the GPU is still reading, which shows as a flash.
+        while self.need_input == 0 || self.in_flight as usize >= self.samples.len() {
             if !self.wait_event(deadline, &mut out)? {
-                debug!("Encoder did not request input in time; dropping frame");
+                self.refused += 1;
+                debug!("Encoder took no frame in time ({} in a row, {} in flight)", self.refused, self.in_flight);
+                if self.refused >= MAX_REFUSED {
+                    // The caller rebuilds the encoder on this wording.
+                    bail!("device reset needed: the encoder stopped taking frames");
+                }
                 return Ok(out);
             }
         }
+        self.refused = 0;
 
         let idx = self.next_sample;
         self.next_sample = (idx + 1) % self.samples.len();
@@ -596,6 +615,10 @@ impl VideoEncoder for MfVideoEncoder {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
             }
         }
+    }
+
+    fn took_frame(&self) -> bool {
+        self.refused == 0
     }
 
     fn take_output_pts(&mut self) -> Option<u64> {
@@ -1017,6 +1040,106 @@ mod tests {
         }
         assert_eq!(got, (1000..1050).collect::<Vec<u64>>());
         assert_eq!(enc.allowed_lag, 1);
+    }
+
+    /// With every buffer still inside the encoder, the next frame is refused rather than written
+    /// over one of them, and an encoder that stays stuck is reported so it gets rebuilt.
+    #[test]
+    fn a_busy_encoder_refuses_frames_instead_of_overwriting_them() {
+        let (w, h) = (640u32, 480u32);
+        let mut enc = MfVideoEncoder::new(VideoCodec::Hevc, w, h, 60, 8_000_000, None).expect("hardware HEVC encoder");
+        let frame = vec![0x80u8; (w * h * 4) as usize];
+        let pitch = (w * 4) as usize;
+        enc.encode(FrameInput::Cpu { data: &frame, row_pitch: pitch }, w, h, 0).unwrap();
+        assert!(enc.took_frame());
+        let real = enc.in_flight;
+        enc.in_flight = enc.samples.len() as u32 + 1;
+        enc.need_input = 5;
+        let next = enc.next_sample;
+        assert!(enc.encode(FrameInput::Cpu { data: &frame, row_pitch: pitch }, w, h, 1).unwrap().is_empty());
+        assert!(!enc.took_frame());
+        assert_eq!(enc.next_sample, next, "no buffer was touched");
+        enc.refused = MAX_REFUSED - 1;
+        let e = enc.encode(FrameInput::Cpu { data: &frame, row_pitch: pitch }, w, h, 2).unwrap_err();
+        assert!(e.to_string().contains("device reset"));
+        enc.in_flight = real;
+        enc.need_input = 1;
+        enc.encode(FrameInput::Cpu { data: &frame, row_pitch: pitch }, w, h, 3).unwrap();
+        assert!(enc.took_frame(), "it takes frames again once there is room");
+    }
+
+    /// What the tablet shows at 144 Hz, checked picture by picture. Run by hand:
+    /// `CONET_TEST_DUMP=<dir>` gets the stream and the numbers drawn into the accepted frames.
+    #[test]
+    #[ignore]
+    fn numbered_frames_for_a_decoder_to_check() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::*;
+        let (w, h) = (2880u32, 1800u32);
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).unwrap();
+        }
+        let (device, context) = (device.unwrap(), context.unwrap());
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let (mut texture, mut view) = (None, None);
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+            device.CreateRenderTargetView(texture.as_ref().unwrap(), None, Some(&mut view)).unwrap();
+        }
+        let (texture, view) = (texture.unwrap(), view.unwrap());
+        let context1: ID3D11DeviceContext1 = context.cast().unwrap();
+        for round in 0..std::env::var("CONET_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1) {
+        let mut enc = create_video_encoder_with_codec(VideoCodec::Hevc, w, h, 144, 100_000_000, Some(&device)).unwrap();
+        let (mut stream, mut sent, mut worst) = (Vec::new(), Vec::new(), 0u128);
+        let start = Instant::now();
+        for i in 0..1008u32 {
+            while start.elapsed().as_micros() < i as u128 * 6944 {
+                std::hint::spin_loop();
+            }
+            // Twelve bars across the picture: the number of the frame in binary.
+            for bit in 0..12u32 {
+                let v = if i >> bit & 1 == 1 { 0.9 } else { 0.1 };
+                let rect = windows::Win32::Foundation::RECT { left: (bit * 240) as i32, top: 0, right: (bit * 240 + 240) as i32, bottom: h as i32 };
+                unsafe { context1.ClearView(&view, &[v, v, v, 1.0], Some(&[rect])) };
+            }
+            let t = Instant::now();
+            for u in enc.encode(FrameInput::Gpu { texture: com_raw(&texture) }, w, h, i as u64).unwrap() {
+                stream.extend_from_slice(&u);
+            }
+            worst = worst.max(t.elapsed().as_micros());
+            if enc.took_frame() {
+                sent.push(i.to_string());
+            }
+            if i % 37 == 0 {
+                enc.set_bitrate(if i % 2 == 0 { 100_000_000 } else { 144_000_000 });
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(4));
+            for u in enc.drain().unwrap() {
+                stream.extend_from_slice(&u);
+            }
+        }
+        println!("round {round}: {} of 1008 frames taken, slowest call {} us", sent.len(), worst);
+        if let Some(dir) = std::env::var_os("CONET_TEST_DUMP") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::write(dir.join("numbered.hevc"), stream).unwrap();
+            std::fs::write(dir.join("numbered.txt"), sent.join(" ")).unwrap();
+        }
+        }
     }
 
     #[test]
